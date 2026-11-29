@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2021-26 MIT 6.102/6.031 course staff, all rights reserved.
+     Reconstructed for self-study from the public ps4 handout.
+     PROVIDED CODE: Memory Scramble web client. Speaks the HTTP protocol in src/server.ts. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Scramble</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; background: #fafafa; color: #222; }
+  fieldset { border: 1px solid #ccc; margin-bottom: 12px; }
+  #board { display: grid; gap: 6px; margin: 12px 0; }
+  .spot { width: 64px; height: 64px; border-radius: 8px; border: 2px solid transparent;
+          display: flex; align-items: center; justify-content: center; font-size: 28px; cursor: pointer;
+          overflow: hidden; word-break: break-all; }
+  .none { background: transparent; cursor: default; }
+  .down { background: #4a6fa5; }
+  .up   { background: #fff; border-color: #aaa; }
+  .my   { background: #fff; border-color: #e07b00; box-shadow: 0 0 0 2px #e07b00; }
+  #status { min-height: 1.4em; color: #a33; }
+  code { background: #eee; padding: 0 3px; }
+</style>
+</head>
+<body>
+<h1>Memory Scramble</h1>
+
+<fieldset>
+  <legend>Connection</legend>
+  <label>Server <input id="server" size="30"></label>
+  <label>Player ID <input id="player" size="16"></label>
+  <label><input type="checkbox" id="watching"> update by watching (instead of polling)</label>
+</fieldset>
+
+<div id="board"></div>
+<div id="status"></div>
+
+<fieldset>
+  <legend>Replace cards (map)</legend>
+  <label>from <input id="fromCard" size="8"></label>
+  <label>to <input id="toCard" size="8"></label>
+  <button id="replace">Replace</button>
+</fieldset>
+
+<p>Click a card to flip it. <code>my</code> cards are outlined in orange.</p>
+
+<script>
+'use strict';
+
+const serverInput = document.getElementById('server');
+const playerInput = document.getElementById('player');
+const watchingBox = document.getElementById('watching');
+const boardDiv = document.getElementById('board');
+const statusDiv = document.getElementById('status');
+
+// default server: the one that served this page, or localhost:8080 if opened as a file
+serverInput.value = location.protocol.startsWith('http') ? location.host : 'localhost:8080';
+// a new random player ID each time the page is opened
+playerInput.value = 'player_' + Math.random().toString(36).slice(2, 8);
+
+function url(...parts) {
+  const server = serverInput.value.trim();
+  const base = server.match(/^https?:\/\//) ? server : 'http://' + server;
+  return base + '/' + parts.map(encodeURIComponent).join('/');
+}
+
+/** Parse BOARD_STATE text and draw it. */
+function show(boardState) {
+  const lines = boardState.split(/\r?\n/);
+  const match = (lines[0] ?? '').match(/^(\d+)x(\d+)$/);
+  if (!match) { statusDiv.textContent = 'bad board state: ' + boardState; return; }
+  const rows = parseInt(match[1]), columns = parseInt(match[2]);
+  boardDiv.style.gridTemplateColumns = `repeat(${columns}, 64px)`;
+  boardDiv.replaceChildren();
+  for (let row = 0; row < rows; ++row) {
+    for (let column = 0; column < columns; ++column) {
+      const spot = lines[1 + row * columns + column] ?? 'none';
+      const [kind, ...rest] = spot.split(' ');
+      const div = document.createElement('div');
+      div.className = 'spot ' + kind;
+      div.textContent = rest.join(' ');
+      div.title = `(${row},${column}) ${spot}`;
+      if (kind !== 'none') { div.addEventListener('click', () => flip(row, column)); }
+      boardDiv.append(div);
+    }
+  }
+}
+
+async function request(...parts) {
+  const response = await fetch(url(...parts));
+  const responseText = await response.text();
+  if (response.ok) { statusDiv.textContent = ''; show(responseText); }
+  else { statusDiv.textContent = responseText; }
+  return response.ok;
+}
+
+async function flip(row, column) {
+  try { await request('flip', playerInput.value, `${row},${column}`); }
+  catch (e) { statusDiv.textContent = 'flip failed: ' + e; }
+}
+
+document.getElementById('replace').addEventListener('click', async () => {
+  const from = document.getElementById('fromCard').value.trim();
+  const to = document.getElementById('toCard').value.trim();
+  if (!from || !to) { statusDiv.textContent = 'enter both cards'; return; }
+  try { await request('replace', playerInput.value, from, to); }
+  catch (e) { statusDiv.textContent = 'replace failed: ' + e; }
+});
+
+// keep the board up to date: poll /look once a second, or loop on /watch
+async function updateLoop() {
+  for (;;) {
+    try {
+      if (watchingBox.checked) { await request('watch', playerInput.value); }
+      else { await request('look', playerInput.value); await new Promise(r => setTimeout(r, 1000)); }
+    } catch (e) {
+      statusDiv.textContent = 'cannot reach server: ' + e;
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+}
+updateLoop();
+</script>
+</body>
+</html>
