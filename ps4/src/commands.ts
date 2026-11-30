@@ -24,8 +24,8 @@ import { Board } from './board.ts';
  *          in the format described in the PS4 handout
  */
 export async function look(board: Board, playerId: string): Promise<string> {
-    throw new Error('look function not implemented');
     // implement with glue code only, at most three lines
+    return board.look(playerId);
 }
 
 /**
@@ -45,8 +45,8 @@ export async function look(board: Board, playerId: string): Promise<string> {
  * @throws an error (in a rejected promise) if the flip operation fails as described in the PS4 handout.
  */
 export async function flip(board: Board, playerId: string, row: number, column: number): Promise<string> {
-    throw new Error('flip function not implemented');
     // implement with glue code only, at most three lines
+    return board.flip(playerId, row, column);
 }
 
 /**
