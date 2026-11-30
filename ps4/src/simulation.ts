@@ -60,12 +60,12 @@ async function simulationMain(): Promise<void> {
                 await randomDelay();
                 // TODO try to flip over a first card at (randomInt(size), randomInt(size))
                 //      which might wait until this player can control that card
-                board.flip(playerId, randomInt(rows), randomInt(columns));
+                await board.flip(playerId, randomInt(rows), randomInt(columns));
 
                 await randomDelay();
                 // TODO and if that succeeded,
                 //      try to flip over a second card at (randomInt(size), randomInt(size))
-                board.flip(playerId, randomInt(rows), randomInt(columns));
+                await board.flip(playerId, randomInt(rows), randomInt(columns));
             } catch (err) {
                 console.error('attempt to flip a card failed:', err);
             }

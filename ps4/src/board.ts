@@ -30,15 +30,18 @@ export class Board {
 
     private readonly grid: Array<Array<Cell | undefined>>;
     private readonly players: Map<string, PlayerState>;
+    private readonly waiters: Map<string, Array<() => void>>;
 
     // Abstraction function:
-    //   AF(grid, players) = a board with grid.length rows and grid[0].length columns where
+    //   AF(grid, players, waiters) = a board with grid.length rows and grid[0].length columns where
     //     space (r,c) is empty if grid[r][c] === undefined; otherwise it holds card grid[r][c].card,
     //     face up iff grid[r][c].faceUp, and controlled by player grid[r][c].controller
     //     (or by no one if undefined);
     //     every player p who has played is a key of players, and players.get(p) is the part of
     //     p's current or previous attempt that rules 2-x and 3-x still need.
     //     A player missing from players has never flipped.
+    //     For each key `r,c` of waiters, waiters.get(`r,c`) holds one wake-up function per
+    //     pending first-card flip that is waiting (rule 1-D) for the card at (r,c) to be released.
     // Representation invariant:
     //   grid.length >= 1, and every row has the same length >= 1;
     //   every card is a non-empty string matching /^\S+$/;
@@ -50,10 +53,13 @@ export class Board {
     //       s.matched is false, and s.previousCards is empty;
     //     - s.previousCards has length 0, 1 or 2;
     //     - if s.matched, s.previousCards has 2 positions, both cells non-empty and controlled by p;
-    //   a cell is controlled by p only if it is p's firstCard or (s.matched and in s.previousCards).
+    //   a cell is controlled by p only if it is p's firstCard or (s.matched and in s.previousCards);
+    //   for each (key, list) in waiters: key is `r,c` for a position inside the grid, list is
+    //     non-empty, and the cell at (r,c) is non-empty and controlled by some player.
     // Safety from rep exposure:
-    //   all fields are private and readonly; grid, its row arrays, its Cell objects, and players
-    //   (with its PlayerState and Position objects) are mutable but never returned or passed out;
+    //   all fields are private and readonly; grid, its row arrays, its Cell objects, players
+    //   (with its PlayerState and Position objects), and waiters (with its arrays) are mutable but
+    //   never returned or passed out; the wake-up functions are only ever called, never shared;
     //   the constructor is private and only called by parseFromFile with a freshly built grid;
     //   every public method returns a string or number (immutable).
 
@@ -65,6 +71,7 @@ export class Board {
     private constructor(grid: ReadonlyArray<ReadonlyArray<string>>) {
         this.grid = grid.map(row => row.map(card => ({ card, faceUp: false, controller: undefined })));
         this.players = new Map();
+        this.waiters = new Map();
         this.checkRep();
     }
 
@@ -121,6 +128,57 @@ export class Board {
             controlled.delete(playerId);
         }
         assert.strictEqual(controlled.size, 0, 'every controller must be a player in players');
+
+        // waiters: only on controlled cards inside the grid
+        for (const [key, list] of this.waiters) {
+            const match = /^(\d+),(\d+)$/.exec(key);
+            assert(match !== null, `bad waiters key: ${key}`);
+            const position = { row: parseInt(match[1]!), column: parseInt(match[2]!) };
+            assert(inGrid(position), `waiters key outside the grid: ${key}`);
+            assert(list.length > 0, `empty wait list for ${key}`);
+            assert(cellAt(position)?.controller !== undefined, `waiting on a card nobody controls: ${key}`);
+        }
+    }
+
+    /**
+     * @param position a space on this board
+     * @returns the key of `position` in waiters
+     */
+    private static waitKey({ row, column }: Position): string {
+        return `${row},${column}`;
+    }
+
+    /**
+     * Wait until the card at `position` is released or removed. Does not busy-wait: the returned
+     * promise is fulfilled by a later call to release(position).
+     *
+     * @param position a space whose card is currently controlled by some player
+     * @returns a promise that fulfills the next time the card at `position` stops being controlled
+     *          (given up, or removed from the board); it never rejects
+     */
+    private waitForRelease(position: Position): Promise<void> {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        const key = Board.waitKey(position);
+        const list = this.waiters.get(key) ?? [];
+        list.push(resolve);
+        this.waiters.set(key, list);
+        return promise;
+    }
+
+    /**
+     * Wake every flip waiting for the card at `position`. Each woken flip must check the space
+     * again, because the card may be gone or taken by another woken flip.
+     * Must be called whenever the card at `position` stops being controlled.
+     *
+     * @param position a space whose card was just given up or removed
+     */
+    private release(position: Position): void {
+        const key = Board.waitKey(position);
+        const list = this.waiters.get(key) ?? [];
+        this.waiters.delete(key);
+        for (const wake of list) {
+            wake();
+        }
     }
 
     /**
@@ -173,13 +231,13 @@ export class Board {
      *         controlled by any player on a second flip (2-B). On 2-A/2-B, playerId has given up
      *         control of their first card, which stays face up.
      */
-    public flip(playerId: string, row: number, column: number): string {
+    public async flip(playerId: string, row: number, column: number): Promise<string> {
         const state = this.players.get(playerId) ?? { firstCard: undefined, previousCards: [], matched: false };
         this.players.set(playerId, state);
 
         if (state.firstCard === undefined) {
             this.finishPreviousAttempt(state);
-            this.flipFirstCard(playerId, state, row, column);
+            await this.flipFirstCard(playerId, state, row, column);
         } else {
             this.flipSecondCard(playerId, state, state.firstCard, row, column);
         }
@@ -200,6 +258,7 @@ export class Board {
             const cell = this.grid[row]![column];
             if (state.matched) {
                 this.grid[row]![column] = undefined;                                       // 3-A
+                this.release({ row, column });
             } else if (cell !== undefined && cell.faceUp && cell.controller === undefined) {
                 cell.faceUp = false;                                                       // 3-B
             }
@@ -215,20 +274,27 @@ export class Board {
      * @param state playerId's state; must not hold a first card or previous cards
      * @param row row of the card, in [0, rows)
      * @param column column of the card, in [0, columns)
-     * @throws Error if there is no card there (1-A) or another player controls it
-     *         (1-D, until waiting is added in Problem 3); the board is then unchanged
+     * If another player controls the card (1-D), waits until it is given up or removed, then
+     * tries again; other operations on the board continue normally while this one waits.
+     *
+     * @returns a promise that fulfills once playerId controls the card at (row, column)
+     * @throws Error (in a rejected promise) if there is no card there (1-A), including when the card
+     *         is removed while this flip is waiting; the board is then unchanged by this flip
      */
-    private flipFirstCard(playerId: string, state: PlayerState, row: number, column: number): void {
-        const cell = this.grid[row]![column];
-        if (cell === undefined) {
-            throw new Error(`no card at (${row},${column})`);                                  // 1-A
+    private async flipFirstCard(playerId: string, state: PlayerState, row: number, column: number): Promise<void> {
+        while (true) {
+            const cell = this.grid[row]![column];
+            if (cell === undefined) {
+                throw new Error(`no card at (${row},${column})`);                              // 1-A
+            }
+            if (cell.controller === undefined) {
+                cell.faceUp = true;                                                            // 1-B / 1-C
+                cell.controller = playerId;
+                state.firstCard = { row, column };
+                return;
+            }
+            await this.waitForRelease({ row, column });                                        // 1-D
         }
-        if (cell.controller !== undefined) {
-            throw new Error(`card at (${row},${column}) is controlled by another player`);     // 1-D
-        }
-        cell.faceUp = true;                                                                    // 1-B / 1-C
-        cell.controller = playerId;
-        state.firstCard = { row, column };
     }
 
     /**
@@ -252,6 +318,7 @@ export class Board {
 
         if (cell === undefined || cell.controller !== undefined) {
             firstCell.controller = undefined;                                                  // 2-A / 2-B
+            this.release(first);
             state.previousCards = [first];
             throw new Error(`cannot flip (${row},${column}) as a second card`);
         }
@@ -263,6 +330,7 @@ export class Board {
             state.matched = true;
         } else {
             firstCell.controller = undefined;                                                  // 2-E
+            this.release(first);
         }
     }
 
