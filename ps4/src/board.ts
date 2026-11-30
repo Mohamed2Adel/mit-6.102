@@ -71,6 +71,13 @@ export class Board {
     /** Assert the rep invariant. */
     private checkRep(): void {
         // TODO assert each RI clause above
+        const regex: RegExp = /^\S+$/;
+        assert(this.grid.length >= 1);
+        assert(this.grid.every(row => row.every(cell => cell === undefined || regex.test(cell.card))));
+        const columns = this.grid[0]?.length;
+        assert(this.grid.every(row => row.length === columns));
+        //assert(this.grid.every(row => row.every(cell => {if(cell !== undefined && cell.controller === undefined) {cell.faceUp = false;}} )));
+        //assert(this.grid.every(row => row.every(cell => {if(cell !== undefined && cell.controller !== undefined) {cell.faceUp = true;}} )));
     }
 
     /**
@@ -82,7 +89,29 @@ export class Board {
      *          controlled by playerId), or `up CARD` (face up, controlled by another player or no one)
      */
     public look(playerId: string): string {
-        throw new Error('not implemented yet');
+        this.checkRep();
+        let result = `${this.rows}x${this.columns}\n`;
+        for(let i=0; i<this.rows; i++) {
+            for(let j=0; j<this.columns; j++) {
+                if(this.grid[i]![j]?.card === undefined) {
+                    result += 'none';
+                }
+                else if(this.grid[i]![j]?.controller === playerId) {
+                    // add my card
+                    result += `my ${this.grid[i]![j]?.card}`;
+                }
+                else if(this.grid[i]![j]?.faceUp === true) {
+                    // add up 
+                    result += `up ${this.grid[i]![j]?.card}`;
+                }
+                else {
+                    // add down
+                    result += 'down';
+                }
+                result += '\n';
+            }
+        }
+        return result;
     }
 
     /**
@@ -102,17 +131,106 @@ export class Board {
      *         control of their first card, which stays face up.
      */
     public flip(playerId: string, row: number, column: number): string {
-        throw new Error('not implemented yet');
+        const state = this.players.get(playerId) ?? { firstCard: undefined, previousCards: [], matched: false };
+        this.players.set(playerId, state);
+
+        if (state.firstCard === undefined) {
+            this.finishPreviousAttempt(state);
+            this.flipFirstCard(playerId, state, row, column);
+        } else {
+            this.flipSecondCard(playerId, state, state.firstCard, row, column);
+        }
+        this.checkRep();
+        return this.look(playerId);
+    }
+
+    /**
+     * Finish a player's previous attempt, before they flip a new first card (rules 3-A, 3-B):
+     * a matched pair they still control is removed; otherwise each of their previous cards that is
+     * still on the board, face up, and not controlled by anyone turns face down.
+     * Afterwards the player has no previous cards.
+     *
+     * @param state the player's state; must not hold a first card
+     */
+    private finishPreviousAttempt(state: PlayerState): void {
+        for (const { row, column } of state.previousCards) {
+            const cell = this.grid[row]![column];
+            if (state.matched) {
+                this.grid[row]![column] = undefined;                                       // 3-A
+            } else if (cell !== undefined && cell.faceUp && cell.controller === undefined) {
+                cell.faceUp = false;                                                       // 3-B
+            }
+        }
+        state.previousCards = [];
+        state.matched = false;
+    }
+
+    /**
+     * A player holding no first card tries to take the card at (row, column) (rules 1-A to 1-D).
+     *
+     * @param playerId ID of the player
+     * @param state playerId's state; must not hold a first card or previous cards
+     * @param row row of the card, in [0, rows)
+     * @param column column of the card, in [0, columns)
+     * @throws Error if there is no card there (1-A) or another player controls it
+     *         (1-D, until waiting is added in Problem 3); the board is then unchanged
+     */
+    private flipFirstCard(playerId: string, state: PlayerState, row: number, column: number): void {
+        const cell = this.grid[row]![column];
+        if (cell === undefined) {
+            throw new Error(`no card at (${row},${column})`);                                  // 1-A
+        }
+        if (cell.controller !== undefined) {
+            throw new Error(`card at (${row},${column}) is controlled by another player`);     // 1-D
+        }
+        cell.faceUp = true;                                                                    // 1-B / 1-C
+        cell.controller = playerId;
+        state.firstCard = { row, column };
+    }
+
+    /**
+     * A player holding first card `first` tries to flip a second card at (row, column)
+     * (rules 2-A to 2-E). Afterwards the player holds no first card, and their previous cards
+     * are the cards of this attempt.
+     *
+     * @param playerId ID of the player
+     * @param state playerId's state; its firstCard must be `first`
+     * @param first position of the player's first card
+     * @param row row of the second card, in [0, rows)
+     * @param column column of the second card, in [0, columns)
+     * @throws Error if there is no card there (2-A) or any player controls it, including
+     *         playerId (2-B); playerId has then given up control of the first card, which stays face up
+     */
+    private flipSecondCard(playerId: string, state: PlayerState, first: Position,
+                           row: number, column: number): void {
+        const firstCell = this.grid[first.row]![first.column]!;   // safe: RI says the firstCard cell exists
+        const cell = this.grid[row]![column];
+        state.firstCard = undefined;
+
+        if (cell === undefined || cell.controller !== undefined) {
+            firstCell.controller = undefined;                                                  // 2-A / 2-B
+            state.previousCards = [first];
+            throw new Error(`cannot flip (${row},${column}) as a second card`);
+        }
+
+        cell.faceUp = true;                                                                    // 2-C
+        state.previousCards = [first, { row, column }];
+        if (cell.card === firstCell.card) {
+            cell.controller = playerId;                                                        // 2-D
+            state.matched = true;
+        } else {
+            firstCell.controller = undefined;                                                  // 2-E
+        }
     }
 
     /** @returns number of rows of this board, >= 1 */
     public get rows(): number {
-        throw new Error('not implemented yet');
+        return this.grid.length;
     }
 
     /** @returns number of columns of this board, >= 1 */
     public get columns(): number {
-        throw new Error('not implemented yet');
+        return this.grid[0]!.length;
     }
 
     /** @returns a human-readable view of the whole board (all cards, face state, controllers), for debugging */
@@ -130,7 +248,46 @@ export class Board {
      * @throws Error (in a rejected promise) if the file cannot be read or is not a valid game board
      */
     public static async parseFromFile(filename: string): Promise<Board> {
-        throw new Error('parseFromFile not implemented');
+        const content = await fs.promises.readFile(filename, {encoding: 'utf-8'});
+        const lines: Array<string> = content.split(/\r?\n/);
+        
+        if(lines[lines.length-1] !== '') {
+            throw new Error('last line is not empty');
+        }
+        lines.pop(); // delete the last empty line
+        
+        const regex: RegExp = /^([0-9]+)x([0-9]+)$/;
+        const header = lines.shift();
+        
+        if(header === undefined) {
+            throw new Error('header is undefined');
+        }
+        
+        const match = regex.exec(header);
+        if(match === null) {
+            throw new Error('first line is not valid');
+        }
+        
+        const rows = parseInt(match[1]!);
+        const columns = parseInt(match[2]!);
+
+        if(rows < 1 || columns < 1) {
+            throw new Error('rows and columns has invalid size');
+        }
+
+        if(lines.length !== rows*columns) {
+            throw new Error('card length is invalid');
+        }
+
+        if (!lines.every(card => /^\S+$/.test(card))) {
+            throw new Error('every card must be nonempty with no whitespace');
+        }
+
+        const grid: Array<Array<string>> = [];
+        for(let row=0; row<rows; row++) {
+            grid.push(lines.slice(row*columns, (row + 1)*columns));
+        }
+        return new Board(grid);
     }
 }
 
