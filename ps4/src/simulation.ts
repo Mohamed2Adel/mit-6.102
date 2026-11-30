@@ -21,7 +21,6 @@ import { Board } from './board.ts';
 async function simulationMain(): Promise<void> {
     const filename = 'boards/ab.txt';
     const board: Board = await Board.parseFromFile(filename);
-    const size = 5;              // TODO: get the board's size from `board` instead
     const players = 1;           // Problem 3: increase to simulate concurrent players
     const tries = 10;            // number of (first card, second card) attempts per player
     const maxDelayMilliseconds = 100;
@@ -53,25 +52,25 @@ async function simulationMain(): Promise<void> {
     async function player(playerNumber: number): Promise<void> {
         // TODO set up this player on the board if necessary
         const playerId = `player${playerNumber}`;
+        const rows = board.rows;
+        const columns = board.columns;
 
         for (let jj = 0; jj < tries; ++jj) {
             try {
                 await randomDelay();
                 // TODO try to flip over a first card at (randomInt(size), randomInt(size))
                 //      which might wait until this player can control that card
-                void playerId;
+                board.flip(playerId, randomInt(rows), randomInt(columns));
 
                 await randomDelay();
                 // TODO and if that succeeded,
                 //      try to flip over a second card at (randomInt(size), randomInt(size))
+                board.flip(playerId, randomInt(rows), randomInt(columns));
             } catch (err) {
                 console.error('attempt to flip a card failed:', err);
             }
         }
     }
-
-    void randomInt;
-    void size;
 }
 
 /**

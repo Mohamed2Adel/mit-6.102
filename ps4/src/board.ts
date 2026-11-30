@@ -47,7 +47,7 @@ export class Board {
     //   for each (p, s) in players:
     //     - every Position in s.firstCard / s.previousCards is inside the grid;
     //     - if s.firstCard is defined, that cell is non-empty, face up, controlled by p,
-    //       and s.matched is false;
+    //       s.matched is false, and s.previousCards is empty;
     //     - s.previousCards has length 0, 1 or 2;
     //     - if s.matched, s.previousCards has 2 positions, both cells non-empty and controlled by p;
     //   a cell is controlled by p only if it is p's firstCard or (s.matched and in s.previousCards).
@@ -70,14 +70,57 @@ export class Board {
 
     /** Assert the rep invariant. */
     private checkRep(): void {
-        // TODO assert each RI clause above
-        const regex: RegExp = /^\S+$/;
-        assert(this.grid.length >= 1);
-        assert(this.grid.every(row => row.every(cell => cell === undefined || regex.test(cell.card))));
-        const columns = this.grid[0]?.length;
-        assert(this.grid.every(row => row.length === columns));
-        //assert(this.grid.every(row => row.every(cell => {if(cell !== undefined && cell.controller === undefined) {cell.faceUp = false;}} )));
-        //assert(this.grid.every(row => row.every(cell => {if(cell !== undefined && cell.controller !== undefined) {cell.faceUp = true;}} )));
+        // grid: at least 1x1 and rectangular
+        const columns = this.grid[0]?.length ?? 0;
+        assert(this.grid.length >= 1 && columns >= 1, 'grid must be at least 1x1');
+        assert(this.grid.every(row => row.length === columns), 'grid must be rectangular');
+
+        // cells: valid cards; controlled implies face up; count how many cells each player controls
+        const controlled = new Map<string, number>();
+        for (const row of this.grid) {
+            for (const cell of row) {
+                if (cell === undefined) { continue; }
+                assert(/^\S+$/.test(cell.card), `invalid card: ${cell.card}`);
+                if (cell.controller !== undefined) {
+                    assert(cell.faceUp, 'a controlled card must be face up');
+                    controlled.set(cell.controller, (controlled.get(cell.controller) ?? 0) + 1);
+                }
+            }
+        }
+
+        const inGrid = ({ row, column }: Position): boolean =>
+            Number.isInteger(row) && Number.isInteger(column)
+            && 0 <= row && row < this.grid.length && 0 <= column && column < columns;
+        const cellAt = ({ row, column }: Position): Cell | undefined => this.grid[row]?.[column];
+
+        // players: their state agrees with the grid
+        for (const [playerId, state] of this.players) {
+            assert(state.previousCards.length <= 2, 'at most 2 previous cards');
+            assert(state.previousCards.every(inGrid), 'previous cards must be inside the grid');
+            let expectedControlled = 0;
+            if (state.firstCard !== undefined) {
+                assert(inGrid(state.firstCard), 'first card must be inside the grid');
+                const first = cellAt(state.firstCard);
+                assert(first !== undefined && first.faceUp && first.controller === playerId,
+                       'first card must be on the board, face up, and controlled by its player');
+                assert(!state.matched && state.previousCards.length === 0,
+                       'a player holding a first card has no previous cards');
+                expectedControlled = 1;
+            }
+            if (state.matched) {
+                const [a, b] = state.previousCards.map(cellAt);
+                assert(state.previousCards.length === 2 && a !== undefined && b !== undefined,
+                       'a matched pair is 2 cards still on the board');
+                assert(a.controller === playerId && b.controller === playerId,
+                       'a matched pair is controlled by its player');
+                assert(a.card === b.card, 'a matched pair must have equal cards');
+                expectedControlled = 2;
+            }
+            assert.strictEqual(controlled.get(playerId) ?? 0, expectedControlled,
+                               `${playerId} controls the wrong number of cards`);
+            controlled.delete(playerId);
+        }
+        assert.strictEqual(controlled.size, 0, 'every controller must be a player in players');
     }
 
     /**
@@ -233,9 +276,19 @@ export class Board {
         return this.grid[0]!.length;
     }
 
-    /** @returns a human-readable view of the whole board (all cards, face state, controllers), for debugging */
+    /**
+     * @returns a human-readable view of the whole board, for debugging: the `ROWxCOLUMN` size, then
+     *          one line per row, each space shown as `-` (empty), `CARD:down`, `CARD:up`
+     *          (face up, uncontrolled), or `CARD:PLAYER` (face up, controlled by PLAYER),
+     *          separated by spaces
+     */
     public toString(): string {
-        throw new Error('not implemented yet');
+        const rows = this.grid.map(row => row.map(cell => {
+            if (cell === undefined) { return '-'; }
+            const state = cell.controller ?? (cell.faceUp ? 'up' : 'down');
+            return `${cell.card}:${state}`;
+        }).join(' '));
+        return `${this.rows}x${this.columns}\n` + rows.join('\n');
     }
 
     /**
