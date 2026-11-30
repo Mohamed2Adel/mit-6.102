@@ -19,8 +19,8 @@ describe('Board', function () {
     //   size: 1x1, square (3x3), non-square (rows != columns)
     //   cards: ASCII, emoji / multi-code-unit, repeated cards
     //   line endings: \n, \r\n
-    //   invalid: file missing, bad header, fewer cards than ROWxCOLUMN, more cards,
-    //            card containing whitespace, empty card line
+    //   invalid: file missing, bad header, zero size, fewer cards than ROWxCOLUMN, more cards,
+    //            card containing whitespace, empty card line, last card not newline-terminated
     //   (rows/columns are checked as part of every valid parseFromFile test)
     //
     // look():
@@ -38,8 +38,55 @@ describe('Board', function () {
     // players: one player; two or more players taking turns in sequence (Alice/Bob/Charlie example)
 
 
-    it('TODO remove this example: parseFromFile on a missing file rejects', async function () {
+    it('parseFromFile: missing file rejects', async function () {
+        // covers invalid: file missing
         await assert.rejects(Board.parseFromFile('boards/no-such-file.txt'));
+    });
+
+    it('parseFromFile: bad header rejects', async function () {
+        // covers invalid: header is "2by2" instead of ROWxCOLUMN
+        await assert.rejects(Board.parseFromFile('test/boards/bad-header.txt'));
+    });
+
+    it('parseFromFile: zero size rejects', async function () {
+        // covers invalid: 0x0 board, grammar needs at least one CARD line
+        await assert.rejects(Board.parseFromFile('test/boards/zero-size.txt'));
+    });
+
+    it('parseFromFile: fewer cards than ROWxCOLUMN rejects', async function () {
+        // covers invalid: 2x2 header, 3 cards
+        await assert.rejects(Board.parseFromFile('test/boards/too-few.txt'));
+    });
+
+    it('parseFromFile: more cards than ROWxCOLUMN rejects', async function () {
+        // covers invalid: 2x2 header, 5 cards
+        await assert.rejects(Board.parseFromFile('test/boards/too-many.txt'));
+    });
+
+    it('parseFromFile: card containing whitespace rejects', async function () {
+        // covers invalid: card line "A B"
+        await assert.rejects(Board.parseFromFile('test/boards/space-in-card.txt'));
+    });
+
+    it('parseFromFile: empty card line rejects', async function () {
+        // covers invalid: empty line among the cards (right number of lines, one is empty)
+        await assert.rejects(Board.parseFromFile('test/boards/empty-line.txt'));
+    });
+
+    it('parseFromFile: last card without final newline rejects', async function () {
+        // covers invalid: last card not newline-terminated
+        await assert.rejects(Board.parseFromFile('test/boards/no-final-newline.txt'));
+    });
+
+    it('parseFromFile: \\r\\n line endings, 2x2, repeated ASCII cards', async function () {
+        // covers line endings \r\n; size square; cards ASCII, repeated
+        const board = await Board.parseFromFile('test/boards/crlf.txt');
+        assert.strictEqual(board.rows, 2);
+        assert.strictEqual(board.columns, 2);
+        assert.strictEqual(board.look('mohamed'), '2x2\n' + 'down\n'.repeat(4));
+        // \r must not end up inside a card: flipping (0,0) then (1,0) is a match of "A" with "A"
+        assert.strictEqual(board.flip('mohamed', 0, 0), '2x2\nmy A\ndown\ndown\ndown\n');
+        assert.strictEqual(board.flip('mohamed', 1, 0), '2x2\nmy A\ndown\nmy A\ndown\n');
     });
 
     it('cover the parseFromFile: square size, all cards starts faceDown', async function() {
