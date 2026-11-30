@@ -21,7 +21,7 @@ import { Board } from './board.ts';
 async function simulationMain(): Promise<void> {
     const filename = 'boards/ab.txt';
     const board: Board = await Board.parseFromFile(filename);
-    const players = 1;           // Problem 3: increase to simulate concurrent players
+    const players = 4;           // concurrent players
     const tries = 10;            // number of (first card, second card) attempts per player
     const maxDelayMilliseconds = 100;
 
@@ -40,34 +40,43 @@ async function simulationMain(): Promise<void> {
         return timeout(random() * maxDelayMilliseconds);
     }
 
-    // start up one or more players as concurrent asynchronous function calls
+    // watch the board concurrently and count its changes (Problem 5)
+    let changes = 0;
+    let finished = false;
+    void (async () => {
+        while (!finished) {
+            await board.watch();
+            ++changes;
+        }
+    })();
+
+    // start up the players as concurrent asynchronous function calls
+    // Note (from the handout): a run may never finish. If one player's last move was a matched pair,
+    // that pair is never removed, and another player waiting to flip one of those cards (rule 1-D)
+    // waits forever. That is correct behavior, not a bug.
     const playerPromises: Array<Promise<void>> = [];
     for (let ii = 0; ii < players; ++ii) {
         playerPromises.push(player(ii));
     }
     // wait for all the players to finish (unless one throws an exception)
     await Promise.all(playerPromises);
+    finished = true;
+    console.log(`all players finished after ${changes} board changes; final board:`);
+    console.log(board.toString());
 
     /** @param playerNumber player to simulate */
     async function player(playerNumber: number): Promise<void> {
-        // TODO set up this player on the board if necessary
         const playerId = `player${playerNumber}`;
-        const rows = board.rows;
-        const columns = board.columns;
-
         for (let jj = 0; jj < tries; ++jj) {
             try {
                 await randomDelay();
-                // TODO try to flip over a first card at (randomInt(size), randomInt(size))
-                //      which might wait until this player can control that card
-                await board.flip(playerId, randomInt(rows), randomInt(columns));
-
+                // first card: may wait (1-D) until this player can control the card
+                await board.flip(playerId, randomInt(board.rows), randomInt(board.columns));
                 await randomDelay();
-                // TODO and if that succeeded,
-                //      try to flip over a second card at (randomInt(size), randomInt(size))
-                await board.flip(playerId, randomInt(rows), randomInt(columns));
+                // reached only if the first flip succeeded
+                await board.flip(playerId, randomInt(board.rows), randomInt(board.columns));
             } catch (err) {
-                console.error('attempt to flip a card failed:', err);
+                console.log(`${playerId}: flip failed: ${err instanceof Error ? err.message : err}`);
             }
         }
     }

@@ -17,23 +17,28 @@ type Position = { row: number, column: number };
  * firstCard = the card they currently hold as a first card (if any);
  * previousCards = the 1 or 2 cards from their last completed attempt, which rules 3-A/3-B act on
  *   at their next first flip (empty if none);
- * matched = whether previousCards was a matching pair that they still control.
+ * matched = whether previousCards was a matching pair that they still control;
+ * waiting = whether one of their first-card flips is waiting for a card (rule 1-D).
  */
-type PlayerState = { firstCard: Position | undefined, previousCards: Position[], matched: boolean };
+type PlayerState = { firstCard: Position | undefined, previousCards: Position[], matched: boolean, waiting: boolean };
 
 /**
  * A mutable Memory Scramble game board: a rows×columns grid of spaces, each empty or holding a card
  * that is face up or face down and possibly controlled by one player, played by any number of
  * players identified by ID following the rules in the PS4 handout.
+ *
+ * Safe for concurrent use: any number of async operations (flip, map, watch, look) may be in
+ * progress at the same time, and their effects interleave as their specs describe.
  */
 export class Board {
 
     private readonly grid: Array<Array<Cell | undefined>>;
     private readonly players: Map<string, PlayerState>;
     private readonly waiters: Map<string, Array<() => void>>;
+    private readonly changeListeners: Array<() => void>;
 
     // Abstraction function:
-    //   AF(grid, players, waiters) = a board with grid.length rows and grid[0].length columns where
+    //   AF(grid, players, waiters, changeListeners) = a board with grid.length rows and grid[0].length columns where
     //     space (r,c) is empty if grid[r][c] === undefined; otherwise it holds card grid[r][c].card,
     //     face up iff grid[r][c].faceUp, and controlled by player grid[r][c].controller
     //     (or by no one if undefined);
@@ -42,6 +47,7 @@ export class Board {
     //     A player missing from players has never flipped.
     //     For each key `r,c` of waiters, waiters.get(`r,c`) holds one wake-up function per
     //     pending first-card flip that is waiting (rule 1-D) for the card at (r,c) to be released.
+    //     changeListeners holds one wake-up function per pending watch() waiting for the next change.
     // Representation invariant:
     //   grid.length >= 1, and every row has the same length >= 1;
     //   every card is a non-empty string matching /^\S+$/;
@@ -53,15 +59,30 @@ export class Board {
     //       s.matched is false, and s.previousCards is empty;
     //     - s.previousCards has length 0, 1 or 2;
     //     - if s.matched, s.previousCards has 2 positions, both cells non-empty and controlled by p;
+    //     - if s.waiting, s.firstCard is undefined, s.previousCards is empty, and s.matched is false;
     //   a cell is controlled by p only if it is p's firstCard or (s.matched and in s.previousCards);
     //   for each (key, list) in waiters: key is `r,c` for a position inside the grid, list is
     //     non-empty, and the cell at (r,c) is non-empty and controlled by some player.
+    //   (changeListeners: no constraint.)
     // Safety from rep exposure:
     //   all fields are private and readonly; grid, its row arrays, its Cell objects, players
-    //   (with its PlayerState and Position objects), and waiters (with its arrays) are mutable but
-    //   never returned or passed out; the wake-up functions are only ever called, never shared;
-    //   the constructor is private and only called by parseFromFile with a freshly built grid;
-    //   every public method returns a string or number (immutable).
+    //   (with its PlayerState and Position objects), waiters (with its arrays) and changeListeners
+    //   are mutable but never returned or passed out; the wake-up functions are only ever called,
+    //   never shared; the constructor is private and only called by parseFromFile with a freshly
+    //   built grid; every public method returns a string, a number, or a Promise<void|string>.
+    // Safety from race conditions:
+    //   JavaScript runs one operation at a time, and other operations can only run at an `await`.
+    //   Every change to the rep happens in a synchronous stretch of code with no `await` inside, and
+    //   checkRep() holds at the end of each stretch, so no operation ever sees a half-done change.
+    //   The only `await`s in this class are:
+    //   - flipFirstCard waiting for a card (1-D): after waking up it reads the cell again before
+    //     acting, because the card may have been removed or taken by another woken flip;
+    //   - map waiting for f: it then replaces, in one synchronous step, every card that still has
+    //     the old string, so cards that matched still match; it never waits on the board itself;
+    //   - watch: it only waits, and changes nothing.
+    //   release() is called wherever a card stops being controlled (2-A/2-B, 2-E, 3-A), so a waiting
+    //   flip cannot be forgotten; a second-card flip never waits (2-B), so players cannot deadlock
+    //   waiting on each other; a player may have at most one waiting flip (state.waiting).
 
     /**
      * Make a board with all cards face down and uncontrolled.
@@ -72,6 +93,7 @@ export class Board {
         this.grid = grid.map(row => row.map(card => ({ card, faceUp: false, controller: undefined })));
         this.players = new Map();
         this.waiters = new Map();
+        this.changeListeners = [];
         this.checkRep();
     }
 
@@ -104,6 +126,10 @@ export class Board {
         for (const [playerId, state] of this.players) {
             assert(state.previousCards.length <= 2, 'at most 2 previous cards');
             assert(state.previousCards.every(inGrid), 'previous cards must be inside the grid');
+            if (state.waiting) {
+                assert(state.firstCard === undefined && state.previousCards.length === 0 && !state.matched,
+                       'a waiting player holds no first card and has no previous cards');
+            }
             let expectedControlled = 0;
             if (state.firstCard !== undefined) {
                 assert(inGrid(state.firstCard), 'first card must be inside the grid');
@@ -221,19 +247,26 @@ export class Board {
      *  - if playerId does not currently control a first card, this is a first-card flip: first finish
      *    their previous attempt (rules 3-A, 3-B), then apply rules 1-A to 1-D;
      *  - otherwise it is a second-card flip: apply rules 2-A to 2-E.
+     * If another player controls the card on a first-card flip (1-D), waits until that card is given
+     * up or removed, then tries again; other operations continue normally while it waits.
      *
      * @param playerId ID of the player flipping; a nonempty string of alphanumeric or underscore characters
      * @param row row of the card; an integer in [0, number of rows)
      * @param column column of the card; an integer in [0, number of columns)
-     * @returns the board state after the flip from playerId's perspective, in the format of look()
-     * @throws Error if the flip fails: no card there (1-A, 2-A), the card is controlled by another
-     *         player on a first flip (1-D, until waiting is added in Problem 3), or the card is
-     *         controlled by any player on a second flip (2-B). On 2-A/2-B, playerId has given up
-     *         control of their first card, which stays face up.
+     * @returns (a promise for) the board state after the flip from playerId's perspective, in the
+     *          format of look()
+     * @throws Error (in a rejected promise) if the flip fails: no card there (1-A, 2-A, including a
+     *         card removed while this flip waited), the card is controlled by any player on a second
+     *         flip (2-B), or playerId already has a first-card flip waiting (then nothing changes).
+     *         On 2-A/2-B, playerId has given up control of their first card, which stays face up.
      */
     public async flip(playerId: string, row: number, column: number): Promise<string> {
-        const state = this.players.get(playerId) ?? { firstCard: undefined, previousCards: [], matched: false };
+        const state = this.players.get(playerId)
+            ?? { firstCard: undefined, previousCards: [], matched: false, waiting: false };
         this.players.set(playerId, state);
+        if (state.waiting) {
+            throw new Error(`${playerId} is already waiting for a card`);
+        }
 
         if (state.firstCard === undefined) {
             this.finishPreviousAttempt(state);
@@ -249,58 +282,74 @@ export class Board {
      * Finish a player's previous attempt, before they flip a new first card (rules 3-A, 3-B):
      * a matched pair they still control is removed; otherwise each of their previous cards that is
      * still on the board, face up, and not controlled by anyone turns face down.
-     * Afterwards the player has no previous cards.
+     * Afterwards the player has no previous cards. Notifies watchers once if any card changed.
      *
      * @param state the player's state; must not hold a first card
      */
     private finishPreviousAttempt(state: PlayerState): void {
+        let changed = false;
         for (const { row, column } of state.previousCards) {
             const cell = this.grid[row]![column];
             if (state.matched) {
                 this.grid[row]![column] = undefined;                                       // 3-A
                 this.release({ row, column });
+                changed = true;
             } else if (cell !== undefined && cell.faceUp && cell.controller === undefined) {
                 cell.faceUp = false;                                                       // 3-B
+                changed = true;
             }
         }
         state.previousCards = [];
         state.matched = false;
+        if (changed) {
+            this.notifyChange();
+        }
     }
 
     /**
      * A player holding no first card tries to take the card at (row, column) (rules 1-A to 1-D).
+     * If another player controls the card (1-D), waits until it is given up or removed, then
+     * tries again; other operations on the board continue normally while this one waits, and
+     * state.waiting is true meanwhile. Notifies watchers if the card turns face up (1-B).
      *
      * @param playerId ID of the player
-     * @param state playerId's state; must not hold a first card or previous cards
+     * @param state playerId's state; must not hold a first card or previous cards, and not be waiting
      * @param row row of the card, in [0, rows)
      * @param column column of the card, in [0, columns)
-     * If another player controls the card (1-D), waits until it is given up or removed, then
-     * tries again; other operations on the board continue normally while this one waits.
-     *
      * @returns a promise that fulfills once playerId controls the card at (row, column)
      * @throws Error (in a rejected promise) if there is no card there (1-A), including when the card
      *         is removed while this flip is waiting; the board is then unchanged by this flip
      */
     private async flipFirstCard(playerId: string, state: PlayerState, row: number, column: number): Promise<void> {
-        while (true) {
-            const cell = this.grid[row]![column];
-            if (cell === undefined) {
-                throw new Error(`no card at (${row},${column})`);                              // 1-A
+        state.waiting = true;
+        try {
+            while (true) {
+                const cell = this.grid[row]![column];
+                if (cell === undefined) {
+                    throw new Error(`no card at (${row},${column})`);                          // 1-A
+                }
+                if (cell.controller === undefined) {
+                    const wasDown = !cell.faceUp;
+                    cell.faceUp = true;                                                        // 1-B / 1-C
+                    cell.controller = playerId;
+                    state.waiting = false;
+                    state.firstCard = { row, column };
+                    if (wasDown) {
+                        this.notifyChange();
+                    }
+                    return;
+                }
+                await this.waitForRelease({ row, column });                                    // 1-D
             }
-            if (cell.controller === undefined) {
-                cell.faceUp = true;                                                            // 1-B / 1-C
-                cell.controller = playerId;
-                state.firstCard = { row, column };
-                return;
-            }
-            await this.waitForRelease({ row, column });                                        // 1-D
+        } finally {
+            state.waiting = false;
         }
     }
 
     /**
      * A player holding first card `first` tries to flip a second card at (row, column)
      * (rules 2-A to 2-E). Afterwards the player holds no first card, and their previous cards
-     * are the cards of this attempt.
+     * are the cards of this attempt. Notifies watchers if the second card turns face up (2-C).
      *
      * @param playerId ID of the player
      * @param state playerId's state; its firstCard must be `first`
@@ -323,6 +372,7 @@ export class Board {
             throw new Error(`cannot flip (${row},${column}) as a second card`);
         }
 
+        const wasDown = !cell.faceUp;
         cell.faceUp = true;                                                                    // 2-C
         state.previousCards = [first, { row, column }];
         if (cell.card === firstCell.card) {
@@ -332,6 +382,95 @@ export class Board {
             firstCell.controller = undefined;                                                  // 2-E
             this.release(first);
         }
+        if (wasDown) {
+            this.notifyChange();
+        }
+    }
+
+    /**
+     * Wait for the next change to the board: a card turning face up or face down, being removed,
+     * or changing from one string to a different string. Taking or giving up control of a card
+     * without turning it, failed flips, and look() are not changes.
+     *
+     * @returns a promise that fulfills at the next change to this board; it never rejects
+     */
+    public watch(): Promise<void> {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        this.changeListeners.push(resolve);
+        return promise;
+    }
+
+    /**
+     * Wake every pending watch(). Must be called once after every synchronous step that changes
+     * the board, as defined in watch().
+     */
+    private notifyChange(): void {
+        const listeners = this.changeListeners.splice(0);
+        for (const wake of listeners) {
+            wake();
+        }
+    }
+
+    /**
+     * Replace every card on the board with f(card), without changing whether it is face up or down,
+     * who controls it, or anything else about the game. f is called once per distinct card string on
+     * the board when map is called.
+     *
+     * Interleaves with other operations: while map waits for f, other operations (including other
+     * maps and this player's own operations) run normally and do not wait for this map.
+     * Pairwise consistent: all cards with the same string are replaced in one atomic step, so cards
+     * that match each other when map starts are never observed not matching while it runs.
+     * If the board changed while f was running, this map replaces the cards that have the old string
+     * at the moment f's result arrives, and never replaces the same card twice.
+     * Notifies watchers once for each step that changes some card's string.
+     *
+     * @param f a mathematical function from cards to cards: for a legal card c, f(c) must be (a promise
+     *          for) a legal card (non-empty, no whitespace), the same every time for the same c
+     * @returns a promise that fulfills when every card has been replaced
+     * @throws Error (in a rejected promise) if f rejects; the replacements already made stay
+     */
+    public async map(f: (card: string) => Promise<string>): Promise<void> {
+        const cards = new Set<string>();
+        for (const row of this.grid) {
+            for (const cell of row) {
+                if (cell !== undefined) {
+                    cards.add(cell.card);
+                }
+            }
+        }
+        const replaced = new Set<Cell>();
+        await Promise.all([...cards].map(async card => {
+            const replacement = await f(card);
+            this.replaceAll(card, replacement, replaced);
+        }));
+    }
+
+    /**
+     * In one atomic step, replace the string of every card on the board that is `from` and is not
+     * in `replaced` with `to`, and add those cards to `replaced`. Notifies watchers if any string
+     * actually changed.
+     *
+     * @param from card string to replace
+     * @param to replacement card string; non-empty, no whitespace
+     * @param replaced cards already handled by the current map call; mutated
+     */
+    private replaceAll(from: string, to: string, replaced: Set<Cell>): void {
+        let changed = false;
+        for (const row of this.grid) {
+            for (const cell of row) {
+                if (cell !== undefined && cell.card === from && !replaced.has(cell)) {
+                    replaced.add(cell);
+                    if (to !== from) {
+                        cell.card = to;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (changed) {
+            this.notifyChange();
+        }
+        this.checkRep();
     }
 
     /** @returns number of rows of this board, >= 1 */
@@ -411,7 +550,3 @@ export class Board {
         return new Board(grid);
     }
 }
-
-// silence unused-import warnings until you use them
-void assert;
-void fs;
